@@ -268,20 +268,42 @@ Authorization is enforced on every admin request by the backend allowlist, so a 
 
 ## Deployment
 
-### Frontend (Vercel)
-```bash
-cd frontend
-npm run build
-# Deploy dist/ folder to Vercel
-```
+Production runs on **Vercel** (frontend), **Render** (backend API) and **Supabase Cloud** (database/auth).
+Both platforms watch this repository, so a push to `main` deploys automatically. `.github/workflows/ci.yml`
+runs the backend tests and the frontend lint/build before each deploy.
 
-### Backend (Railway/Render/Fly.io)
-```bash
-cd backend
-# Build Docker image or use Python buildpack
-# Set environment variables
-# Deploy
-```
+### 1. Backend on Render (native Python)
+
+1. Render → **New + → Web Service** → connect this repository.
+2. Root Directory `backend`, Runtime **Python 3.11**, Plan **Free**.
+3. Build Command `pip install -r requirements.txt`, Start Command
+   `uvicorn app.main:app --host 0.0.0.0 --port $PORT`, Health Check Path `/health`.
+4. Set the environment variables (mirrored in `render.yaml`):
+
+| Variable | Notes |
+|----------|-------|
+| `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Settings → API |
+| `DATABASE_URL` | Required by config but unused — all data goes through Supabase REST |
+| `ADMIN_USER_IDS` | JSON array of Supabase account UUIDs allowed to use `/api/admin` |
+| `CORS_ORIGINS` | `["https://<your-app>.vercel.app"]`, set after step 2 |
+| `DOCKER_ENABLED`, `LOCAL_CODE_EXECUTION_FALLBACK` | `false` — Render has no Docker daemon and the local fallback is unsandboxed |
+| `GROQ_API_KEY`, `GEMINI_API_KEY` | Optional AI providers; features degrade gracefully when empty |
+| `ENVIRONMENT` | `production` |
+
+### 2. Frontend on Vercel
+
+1. Vercel → **New Project** → import this repository.
+2. Framework **Vite**, Root Directory `frontend`, Build Command `npm run build`, Output Directory `dist`.
+3. Build-time environment variable: `VITE_API_URL=https://<your-app>.onrender.com`
+   (the only Vite variable the app reads — see `frontend/.env.example`).
+4. Deploy and copy the `.vercel.app` domain. `vercel.json` supplies the SPA fallback
+   so deep links such as `/login` and `/admin` resolve.
+
+### 3. Connect the two
+
+1. Set `CORS_ORIGINS` on Render to the Vercel domain and let it redeploy.
+2. Supabase → Authentication → URL Configuration: set the Site URL to the Vercel
+   domain and add `https://<your-app>.vercel.app/reset-password` to the redirect URLs.
 
 ### Supabase (Supabase Cloud)
 1. Create project at supabase.com

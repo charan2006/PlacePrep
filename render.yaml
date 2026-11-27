@@ -1,0 +1,45 @@
+# Render Blueprint — backend API (native Python, no Docker).
+# Push this file and use "New +" -> Blueprint, or create the service manually
+# with the values below. Environment secrets use sync: false so they are only
+# entered once, in the Render dashboard.
+services:
+  - type: web
+    name: placeprep-api
+    runtime: python
+    repo: https://github.com/charan2006/PlacePrep
+    branch: main
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      # No Docker daemon on Render: keep code execution off (unsandboxed fallback).
+      - key: DOCKER_ENABLED
+        value: "false"
+      - key: LOCAL_CODE_EXECUTION_FALLBACK
+        value: "false"
+      - key: CODE_EXECUTION_TIMEOUT
+        value: "30"
+      # Required by Settings, unused by the app (all data goes through Supabase REST).
+      - key: DATABASE_URL
+        value: postgresql://postgres@localhost/postgres
+      # Set to ["https://<your-app>.vercel.app"] after the frontend is deployed.
+      - key: CORS_ORIGINS
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: ADMIN_USER_IDS
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
