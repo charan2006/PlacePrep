@@ -1,0 +1,55 @@
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
+
+from app.core.config import get_settings
+from app.api.routes import admin, auth, companies, questions, prep, practice, exams, progress
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    print("Starting PlacePrep API...")
+    yield
+    # Shutdown
+    print("Shutting down PlacePrep API...")
+
+
+settings = get_settings()
+
+app = FastAPI(
+    title="PlacePrep API",
+    description="Placement Preparation Platform API",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Include routers with /api prefix
+api_prefix = "/api"
+app.include_router(auth.router, prefix=api_prefix)
+app.include_router(companies.router, prefix=api_prefix)
+app.include_router(questions.router, prefix=api_prefix)
+app.include_router(prep.router, prefix=api_prefix)
+app.include_router(practice.router, prefix=api_prefix)
+app.include_router(exams.router, prefix=api_prefix)
+app.include_router(progress.router, prefix=api_prefix)
+app.include_router(admin.router, prefix=api_prefix)
+
+
+@app.get("/")
+async def root():
+    return {"message": "PlacePrep API", "version": "1.0.0"}
+
+
+@app.get("/health")
+async def health_check():
+    return {"status": "healthy"}
