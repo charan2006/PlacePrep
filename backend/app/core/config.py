@@ -25,13 +25,32 @@ class Settings(BaseSettings):
     GROQ_API_KEY: Optional[str] = None
     GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
     GROQ_MODEL: str = "qwen/qwen3.8-27b"
-    GROQ_MAX_OUTPUT_TOKENS: int = Field(default=800, gt=0)
+    # A full 8-week plan JSON needs ~2000 tokens; 800 truncated every response,
+    # which forced every generate into the deterministic fallback plan.
+    GROQ_MAX_OUTPUT_TOKENS: int = Field(default=4096, gt=0)
 
     # OpenCode Console inference (https://opencode.ai/docs/console/api/inference)
     # base_url must include /openai/v1 — AsyncOpenAI appends /chat/completions
     OPENCODE_API_KEY: Optional[str] = None
     OPENCODE_BASE_URL: str = "https://opencode.ai/inference/openai/v1"
     OPENCODE_MODEL: str = "deepseek-v4.1-flash-free"
+
+    # OpenRouter aggregator — backup when every direct provider is rate-limited.
+    # Base URL includes /api/v1 so AsyncOpenAI appends /chat/completions.
+    # Comma-separated: each free model has its own per-minute quota, so the
+    # client rotates to the next one instead of failing the whole request.
+    OPENROUTER_API_KEY: Optional[str] = None
+    OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+    OPENROUTER_MODELS: str = (
+        "baidu/ernie-5.5-flash-preview:free,"
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,"
+        "nvidia/nemotron-3.5-super-vl:free,"
+        "recursive/flint-v1.0:free"
+    )
+
+    @property
+    def openrouter_model_list(self) -> list[str]:
+        return [m.strip() for m in self.OPENROUTER_MODELS.split(",") if m.strip()]
 
     # Web search for live company / interview research
     TAVILY_API_KEY: Optional[str] = None
@@ -66,6 +85,7 @@ class Settings(BaseSettings):
             "your-opencode-api-key",
             "your-groq-api-key",
             "your-gemini-api-key",
+            "your-openrouter-api-key",
             "changeme",
         }
 
@@ -75,6 +95,7 @@ class Settings(BaseSettings):
         return (
             usable(self.GROQ_API_KEY)
             or usable(self.GEMINI_API_KEY)
+            or usable(self.OPENROUTER_API_KEY)
             or usable(self.OPENCODE_API_KEY)
             or usable(self.OPENAI_API_KEY)
             or usable(self.ANTHROPIC_API_KEY)

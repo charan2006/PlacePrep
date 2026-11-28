@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 from anthropic import AsyncAnthropic
-from openai import AsyncOpenAI, NotFoundError, RateLimitError
+from openai import AsyncOpenAI, BadRequestError, NotFoundError, RateLimitError
 
 from app.core.config import get_settings
 from app.models.ai import (
@@ -50,6 +50,7 @@ PLACEHOLDER_KEYS = {
     "your-opencode-api-key",
     "your-groq-api-key",
     "your-gemini-api-key",
+    "your-openrouter-api-key",
     "changeme",
 }
 
@@ -62,13 +63,28 @@ def _retry_seconds(exc: RateLimitError) -> float:
     """Groq and Gemini sometimes put the reset duration only in the body."""
     try:
         return max(1, float(exc.response.headers['retry-after']))
-    except (KeyError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    try:
         message = f'{exc} {exc.body}'
-        match = re.search(r'(?:try again|retry) in\s+((?:\d+(?:\.\d+)?[hms])+)', message, re.I)
-        if match:
-            units = {'h': 3600, 'm': 60, 's': 1}
-            return max(1, sum(float(n) * units[u] for n, u in re.findall(r'(\d+(?:\.\d+)?)([hms])', match[1])))
-        return 60
+    except Exception:
+        message = str(exc)
+    match = re.search(r'(?:try again|retry) in\s+((?:\d+(?:\.\d+)?[hms])+)', message, re.I)
+    if match:
+        units = {'h': 3600, 'm': 60, 's': 1}
+        return max(1, sum(float(n) * units[u] for n, u in re.findall(r'(\d+(?:\.\d+)?)([hms])', match[1])))
+    # No usable hint: back off one minute rather than hammering the provider.
+    return 60
+
+
+_SECRET_RE = re.compile(
+    r"\b(gsk_[A-Za-z0-9]+|AIza[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._-]+)\b"
+)
+
+
+def _scrub(text: str) -> str:
+    """Strip anything key-shaped before an error is ever surfaced."""
+    return _SECRET_RE.sub("[redacted]", text)
 
 
 def _extract_json(text: str) -> Any:
@@ -100,8 +116,16 @@ class AIService:
         self.gemini_client = None
         self.gemini_retry_at = 0.0
         self.opencode_client = None
+        self.opencode_retry_at = 0.0
+        self.openrouter_client = None
+        # Per-model cooldown: each free model has its own quota window.
+        self.openrouter_retry_at: Dict[str, float] = {}
         self.openai_client = None
+        self.openai_retry_at = 0.0
         self.anthropic_client = None
+        self.anthropic_retry_at = 0.0
+        # Last LLM failure, redacted — surfaced by /health for debugging.
+        self.last_error: Optional[str] = None
 
         if _usable_key(self.settings.GROQ_API_KEY):
             self.groq_client = AsyncOpenAI(
@@ -118,22 +142,46 @@ class AIService:
             )
         if _usable_key(self.settings.OPENCODE_API_KEY):
             self.opencode_client = AsyncOpenAI(
-                api_key=self.settings.OPENCODE_API_KEY, base_url=self.settings.OPENCODE_BASE_URL,
+                api_key=self.settings.OPENCODE_API_KEY,
+                base_url=self.settings.OPENCODE_BASE_URL,
+                max_retries=0,
+            )
+
+        if _usable_key(self.settings.OPENROUTER_API_KEY):
+            self.openrouter_client = AsyncOpenAI(
+                api_key=self.settings.OPENROUTER_API_KEY,
+                base_url=self.settings.OPENROUTER_BASE_URL,
+                max_retries=0,
+                default_headers={
+                    "HTTP-Referer": "https://placeprep.app",
+                    "X-Title": "PlacePrep",
+                },
             )
 
         if _usable_key(self.settings.OPENAI_API_KEY):
-            self.openai_client = AsyncOpenAI(api_key=self.settings.OPENAI_API_KEY)
+            self.openai_client = AsyncOpenAI(
+                api_key=self.settings.OPENAI_API_KEY, max_retries=0
+            )
         if _usable_key(self.settings.ANTHROPIC_API_KEY):
-            self.anthropic_client = AsyncAnthropic(api_key=self.settings.ANTHROPIC_API_KEY)
+            self.anthropic_client = AsyncAnthropic(
+                api_key=self.settings.ANTHROPIC_API_KEY, max_retries=0
+            )
 
     @property
     def available(self) -> bool:
+        """True while at least one provider is configured and not cooling down."""
+        now = monotonic()
         return bool(
-            (self.groq_client and monotonic() >= self.groq_retry_at)
-            or (self.gemini_client and monotonic() >= self.gemini_retry_at)
-            or self.opencode_client
-            or self.openai_client
-            or self.anthropic_client
+            (self.groq_client and now >= self.groq_retry_at)
+            or (self.gemini_client and now >= self.gemini_retry_at)
+            or (self.opencode_client and now >= self.opencode_retry_at)
+            or (
+                self.openrouter_client
+                and any(now >= self.openrouter_retry_at.get(m, 0.0)
+                        for m in self.settings.openrouter_model_list)
+            )
+            or (self.openai_client and now >= self.openai_retry_at)
+            or (self.anthropic_client and now >= self.anthropic_retry_at)
         )
 
     # ------------------------------------------------------------------
@@ -155,7 +203,7 @@ Return JSON with:
 - gaps: array of potential skill gaps for software engineering roles"""
 
         try:
-            return ResumeAnalysis(**_extract_json(await self._call_llm(prompt, 0.3, groq_budget=256)))
+            return ResumeAnalysis(**_extract_json(await self._call_llm(prompt, 0.3, groq_budget=256, json_mode=True)))
         except Exception as exc:
             logger.info("Resume analysis fallback: %s", exc)
             return self._fallback_resume(resume_text)
@@ -175,7 +223,7 @@ Return JSON with:
 - topics: array of interview topics likely to be covered (e.g., "arrays", "system-design", "sql")"""
 
         try:
-            return JDAnalysis(**_extract_json(await self._call_llm(prompt, 0.3, groq_budget=256)))
+            return JDAnalysis(**_extract_json(await self._call_llm(prompt, 0.3, groq_budget=256, json_mode=True)))
         except Exception as exc:
             logger.info("JD analysis fallback: %s", exc)
             return self._fallback_jd(jd_text)
@@ -197,7 +245,7 @@ Return a JSON array of questions with title, description, constraints, examples
 (input/output/explanation), starter_code for python/javascript/java/cpp, solution,
 explanation, time_limit_minutes and tags."""
 
-        data = _extract_json(await self._call_llm(prompt, 0.7))
+        data = _extract_json(await self._call_llm(prompt, 0.7, json_mode=True))
         return data if isinstance(data, list) else [data]
 
     async def generate_code_feedback(self, request: CodeFeedbackRequest) -> CodeFeedbackResponse:
@@ -216,7 +264,7 @@ Return JSON with correctness, time_complexity, space_complexity, suggestions,
 alternative_approach and edge_cases_missed."""
 
         try:
-            payload = _extract_json(await self._call_llm(prompt, 0.3))
+            payload = _extract_json(await self._call_llm(prompt, 0.3, json_mode=True))
             return CodeFeedbackResponse(**payload)
         except Exception as exc:
             logger.info("Code feedback fallback: %s", exc)
@@ -273,11 +321,22 @@ Return JSON with focus_areas (topic -> priority 1-10) and weekly_plan, an array 
 learning_objectives, estimated_hours and question_counts (topic -> count)."""
 
         try:
-            plan = _extract_json(await self._call_llm(prompt, 0.5))
+            # json_mode: a truncated/invalid body fails over to the next
+            # provider before we ever reach the deterministic fallback plan.
+            plan = _extract_json(
+                await self._call_llm(prompt, 0.5, json_mode=True)
+            )
             if isinstance(plan, dict) and plan.get("weekly_plan"):
                 return plan
+            raise ValueError("LLM plan response had no weekly_plan")
         except Exception as exc:
-            logger.info("Prep plan fallback: %s", exc)
+            logger.warning(
+                "AI prep plan unavailable for %s/%s (%s); using deterministic "
+                "fallback plan. Every provider failed or returned unusable JSON.",
+                company_name or company_id,
+                role_title or role_id,
+                _scrub(str(exc)),
+            )
 
         return self._fallback_prep_plan(
             resume_analysis,
@@ -297,7 +356,7 @@ Exam Data: {json.dumps(exam_data)}
 Return JSON with feedback, strengths, weaknesses, recommendations and topic_priority."""
 
         try:
-            payload = _extract_json(await self._call_llm(prompt, 0.4))
+            payload = _extract_json(await self._call_llm(prompt, 0.4, json_mode=True))
             if isinstance(payload, dict):
                 return payload
         except Exception as exc:
@@ -308,11 +367,39 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
     # ------------------------------------------------------------------
     # LLM plumbing
     # ------------------------------------------------------------------
-    async def _call_llm(self, prompt: str, temperature: float = 0.5, *, groq_budget: Optional[int] = None) -> str:
+    async def _call_llm(
+        self,
+        prompt: str,
+        temperature: float = 0.5,
+        *,
+        groq_budget: Optional[int] = None,
+        json_mode: bool = False,
+    ) -> str:
+        """Call providers in order until one returns usable content.
+
+        `json_mode` validates the body before accepting it, so a truncated
+        response (finish_reason=length) is treated as a provider failure and
+        the next provider is tried instead of returning garbage upstream.
+        """
         if not self.available:
-            raise RuntimeError("No AI provider currently available")
+            self.last_error = "No AI provider currently available (all configured keys are in cooldown or unset)"
+            raise RuntimeError(self.last_error)
 
         errors: List[str] = []
+        budget = min(
+            groq_budget or self.settings.GROQ_MAX_OUTPUT_TOKENS,
+            self.settings.GROQ_MAX_OUTPUT_TOKENS,
+        )
+
+        def accept(name: str, content: Optional[str]) -> str:
+            text = content or ""
+            if not text:
+                raise RuntimeError(f"{name} returned empty content")
+            if json_mode:
+                # Raises on truncated/markdown-mangled output -> failover.
+                _extract_json(text)
+            self.last_error = None
+            return text
 
         # 1. Groq (Primary)
         if self.groq_client and monotonic() >= self.groq_retry_at:
@@ -320,13 +407,10 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
                 response = await self.groq_client.chat.completions.create(
                     model=self.settings.GROQ_MODEL,
                     temperature=temperature,
-                    max_tokens=min(groq_budget or self.settings.GROQ_MAX_OUTPUT_TOKENS, self.settings.GROQ_MAX_OUTPUT_TOKENS),
+                    max_tokens=budget,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                content = response.choices[0].message.content or ""
-                if content:
-                    return content
-                raise RuntimeError("Groq returned empty content")
+                return accept("Groq", response.choices[0].message.content)
             except Exception as exc:
                 if isinstance(exc, RateLimitError):
                     delay = _retry_seconds(exc)
@@ -334,20 +418,47 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
                     logger.warning("Groq quota reached; pausing requests for %.1fs", delay)
                     errors.append("Groq quota reached")
                 else:
-                    errors.append(f"Groq: {exc}")
-                    logger.warning("Groq request failed: %s", exc)
+                    errors.append(f"Groq: {_scrub(str(exc))[:200]}")
+                    logger.warning("Groq request failed: %s", _scrub(str(exc)))
 
-        # 2. Gemini (Secondary / Fallback)
+        # 2. OpenRouter (aggregator: survives Groq/Gemini quota exhaustion).
+        # Each free model has its own per-minute quota, so we rotate through
+        # them instead of letting one 429 block the whole provider.
+        if self.openrouter_client:
+            for model in self.settings.openrouter_model_list:
+                if monotonic() < self.openrouter_retry_at.get(model, 0.0):
+                    continue
+                try:
+                    response = await self.openrouter_client.chat.completions.create(
+                        model=model,
+                        temperature=temperature,
+                        max_tokens=budget,
+                        messages=[{"role": "user", "content": prompt}],
+                    )
+                    return accept(f"OpenRouter[{model}]", response.choices[0].message.content)
+                except Exception as exc:
+                    if isinstance(exc, RateLimitError):
+                        delay = _retry_seconds(exc)
+                        self.openrouter_retry_at[model] = monotonic() + delay
+                        errors.append(f"OpenRouter {model}: quota ({int(delay)}s)")
+                    elif isinstance(exc, (NotFoundError, BadRequestError)):
+                        # Model removed / provider down — stop hammering it.
+                        self.openrouter_retry_at[model] = monotonic() + 300
+                        errors.append(f"OpenRouter {model}: unavailable")
+                    else:
+                        errors.append(f"OpenRouter[{model}]: {_scrub(str(exc))[:160]}")
+                        logger.warning("OpenRouter model %s failed: %s", model, _scrub(str(exc)))
+
+        # 3. Gemini (Secondary / Fallback)
         if self.gemini_client and monotonic() >= self.gemini_retry_at:
             try:
                 response = await self.gemini_client.chat.completions.create(
-                    model=self.settings.GEMINI_MODEL, temperature=temperature,
+                    model=self.settings.GEMINI_MODEL,
+                    temperature=temperature,
+                    max_tokens=budget,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                content = response.choices[0].message.content
-                if content:
-                    return content
-                raise RuntimeError("Gemini returned empty content")
+                return accept("Gemini", response.choices[0].message.content)
             except Exception as exc:
                 if isinstance(exc, NotFoundError):
                     self.gemini_retry_at = monotonic() + 300
@@ -359,59 +470,95 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
                     logger.warning("Gemini quota reached; pausing requests for %.1fs", delay)
                     errors.append("Gemini quota reached")
                 else:
-                    errors.append(f"Gemini: {exc}")
-                    logger.warning("Gemini request failed: %s", exc)
+                    errors.append(f"Gemini: {_scrub(str(exc))[:200]}")
+                    logger.warning("Gemini request failed: %s", _scrub(str(exc)))
 
-
-        if self.opencode_client:
+        # 4. OpenCode (free inference fallback)
+        if self.opencode_client and monotonic() >= self.opencode_retry_at:
             try:
                 response = await self.opencode_client.chat.completions.create(
                     model=self.settings.OPENCODE_MODEL,
                     temperature=temperature,
-                    max_tokens=8000,
+                    max_tokens=budget,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                content = response.choices[0].message.content or ""
-                if content:
-                    return content
-                raise RuntimeError("OpenCode returned empty content")
+                return accept("OpenCode", response.choices[0].message.content)
             except Exception as exc:
-                errors.append(f"OpenCode: {exc}")
-                logger.warning("OpenCode request failed: %s", exc)
+                if isinstance(exc, RateLimitError):
+                    self.opencode_retry_at = monotonic() + _retry_seconds(exc)
+                    errors.append("OpenCode quota reached")
+                else:
+                    errors.append(f"OpenCode: {_scrub(str(exc))[:200]}")
+                    logger.warning("OpenCode request failed: %s", _scrub(str(exc)))
 
-        if self.anthropic_client:
+        # 5. Anthropic
+        if self.anthropic_client and monotonic() >= self.anthropic_retry_at:
             try:
                 response = await self.anthropic_client.messages.create(
                     model="claude-3-5-sonnet-20241022",
-                    max_tokens=8000,
+                    max_tokens=budget,
                     temperature=temperature,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                return response.content[0].text
+                return accept("Anthropic", response.content[0].text)
             except Exception as exc:
-                errors.append(f"Anthropic: {exc}")
-                logger.warning("Anthropic request failed: %s", exc)
+                if isinstance(exc, RateLimitError):
+                    self.anthropic_retry_at = monotonic() + _retry_seconds(exc)
+                    errors.append("Anthropic quota reached")
+                else:
+                    errors.append(f"Anthropic: {_scrub(str(exc))[:200]}")
+                    logger.warning("Anthropic request failed: %s", _scrub(str(exc)))
 
-        if self.openai_client:
+        # 6. OpenAI
+        if self.openai_client and monotonic() >= self.openai_retry_at:
             try:
                 response = await self.openai_client.chat.completions.create(
                     model="gpt-4o",
                     temperature=temperature,
-                    max_tokens=8000,
+                    max_tokens=budget,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                content = response.choices[0].message.content or ""
-                if content:
-                    return content
-                raise RuntimeError("OpenAI returned empty content")
+                return accept("OpenAI", response.choices[0].message.content)
             except Exception as exc:
-                errors.append(f"OpenAI: {exc}")
-                logger.warning("OpenAI request failed: %s", exc)
+                if isinstance(exc, RateLimitError):
+                    self.openai_retry_at = monotonic() + _retry_seconds(exc)
+                    errors.append("OpenAI quota reached")
+                else:
+                    errors.append(f"OpenAI: {_scrub(str(exc))[:200]}")
+                    logger.warning("OpenAI request failed: %s", _scrub(str(exc)))
 
-        raise RuntimeError(
-            "No AI provider available"
-            + (f" ({'; '.join(errors)})" if errors else "")
-        )
+        detail = "No AI provider available" + (f" ({'; '.join(errors)})" if errors else "")
+        self.last_error = detail
+        raise RuntimeError(detail)
+
+    def provider_status(self) -> List[Dict[str, Any]]:
+        """Health snapshot for /health so a quota outage is visible remotely."""
+        now = monotonic()
+
+        def entry(name: str, client: Any, retry_at: Any) -> Dict[str, Any]:
+            configured = bool(client)
+            cooldown = 0.0
+            if isinstance(retry_at, dict):
+                cooldown = max(
+                    (value - now for value in retry_at.values()), default=0.0
+                )
+            elif configured and isinstance(retry_at, (int, float)):
+                cooldown = max(retry_at - now, 0.0)
+            return {
+                "name": name,
+                "configured": configured,
+                "ready": configured and cooldown <= 0,
+                "cooldown_seconds": round(cooldown, 1),
+            }
+
+        return [
+            entry("groq", self.groq_client, self.groq_retry_at),
+            entry("openrouter", self.openrouter_client, self.openrouter_retry_at),
+            entry("gemini", self.gemini_client, self.gemini_retry_at),
+            entry("opencode", self.opencode_client, self.opencode_retry_at),
+            entry("anthropic", self.anthropic_client, self.anthropic_retry_at),
+            entry("openai", self.openai_client, self.openai_retry_at),
+        ]
 
     # ------------------------------------------------------------------
     # Deterministic fallbacks

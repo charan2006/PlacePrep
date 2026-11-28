@@ -51,7 +51,11 @@ class ProviderTests(IsolatedAsyncioTestCase):
         plan = await ai.generate_prep_plan(resume, jd, None, None, total_weeks=4)
         self.assertEqual(len(plan['weekly_plan']), 4)
         create.assert_awaited_once()
-        self.assertLessEqual(create.call_args.kwargs['max_tokens'], 1000)
+        self.assertTrue(
+            all(c.kwargs['max_tokens'] <= ai.settings.GROQ_MAX_OUTPUT_TOKENS
+                for c in create.call_args_list),
+            create.call_args_list,
+        )
 
     async def test_analyst_plan_when_both_providers_fail(self):
         ai = service(GROQ_API_KEY='test', GEMINI_API_KEY='test')

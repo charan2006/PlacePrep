@@ -339,7 +339,7 @@ class ApiClient {
     total_weeks?: number
     focus_areas?: Record<string, unknown>
   } = {}) {
-    return this.request<PrepProgram>({ method: 'POST', url: '/prep/generate', data })
+    return this.request<PrepProgram>({ method: 'POST', url: '/prep/generate', data, timeout: 180000 })
   }
 
   async listPrograms() {

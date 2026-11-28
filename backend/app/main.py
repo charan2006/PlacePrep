@@ -52,4 +52,21 @@ async def root():
 
 @app.get("/health")
 async def health_check():
-    return {"status": "healthy"}
+    """Liveness check plus an AI provider snapshot.
+
+    Render polls this path, so it also answers "why did generation fall back?"
+    without needing server logs: any provider with ready=false is cooling down
+    after a quota/error response.
+    """
+    from app.services.ai_service import get_ai_service
+
+    ai = get_ai_service()
+    providers = ai.provider_status()
+    return {
+        "status": "healthy",
+        "ai": {
+            "any_ready": any(p["ready"] for p in providers),
+            "providers": providers,
+            "last_error": ai.last_error,
+        },
+    }

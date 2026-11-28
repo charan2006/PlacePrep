@@ -322,7 +322,7 @@ Return JSON with:
 - confidence: number 0-1 how confident you are this is the real company"""
 
         try:
-            data = self._parse_json(await self.ai._call_llm(prompt, 0.2))
+            data = self._parse_json(await self.ai._call_llm(prompt, 0.2, json_mode=True))
             if isinstance(data, dict):
                 research = CompanyResearch(
                     is_real=bool(data.get("is_real", True)),
@@ -711,7 +711,7 @@ Prefer topics actually used at this company/role per the web research."""
 
         sources = list(dict.fromkeys(s.get("url") or "" for s in snippets if s.get("url")))
         try:
-            data = self._parse_json(await self.ai._call_llm(prompt, 0.3))
+            data = self._parse_json(await self.ai._call_llm(prompt, 0.3, json_mode=True))
             if isinstance(data, dict):
                 areas = [
                     str(t).strip().lower()
@@ -851,7 +851,7 @@ Return a JSON array of 10-20 objects:
 - description: one short line about the role"""
 
                 try:
-                    data = self._parse_json(await self.ai._call_llm(prompt, 0.3))
+                    data = self._parse_json(await self.ai._call_llm(prompt, 0.3, json_mode=True))
                     items = data if isinstance(data, list) else data.get("roles", [])
                     for item in items:
                         if not isinstance(item, dict) or not item.get("title"):
@@ -1243,7 +1243,7 @@ Return a compact JSON array of exactly {len(batch) * per_topic} questions ({per_
 Return JSON only."""
 
             try:
-                data = self._parse_json(await self.ai._call_llm(prompt, 0.55))
+                data = self._parse_json(await self.ai._call_llm(prompt, 0.55, json_mode=True))
                 items = data if isinstance(data, list) else (data or {}).get("questions", [])
             except Exception as exc:
                 logger.warning("AI question batch failed for %s: %s", batch, exc)
@@ -1435,7 +1435,7 @@ Ground questions in what {company.name} is known to ask. Skip titles that alread
 Return JSON only."""
 
         try:
-            data = self._parse_json(await self.ai._call_llm(prompt, 0.55))
+            data = self._parse_json(await self.ai._call_llm(prompt, 0.55, json_mode=True))
             items = data if isinstance(data, list) else data.get("questions", [])
             cleaned: List[Dict[str, Any]] = []
             for item in items:
