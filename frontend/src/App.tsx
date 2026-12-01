@@ -28,6 +28,12 @@ const NotFound = lazy(() => import('./pages/NotFound'))
 
 function ProtectedRoute({ children }: { children: ReactNode }) {
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated)
+  const isLoading = useAuthStore((state) => state.isLoading)
+  // Auth resolves in the background. Never bounce a signed-in user to
+  // /login before it settles — but do hold the route briefly.
+  if (isLoading) {
+    return <LoadingScreen />
+  }
   if (!isAuthenticated) {
     return <Navigate to="/login" replace />
   }
@@ -36,7 +42,10 @@ function ProtectedRoute({ children }: { children: ReactNode }) {
 
 function PublicRoute({ children }: { children: ReactNode }) {
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated)
-  if (isAuthenticated) {
+  const isLoading = useAuthStore((state) => state.isLoading)
+  // Render public pages straight away: first paint must not wait on a
+  // backend round trip (Render free cold-starts take tens of seconds).
+  if (!isLoading && isAuthenticated) {
     return <Navigate to="/dashboard" replace />
   }
   return <>{children}</>
@@ -45,15 +54,10 @@ function PublicRoute({ children }: { children: ReactNode }) {
 function App() {
   const isAdmin = useAuthStore(state => state.profile?.is_admin)
   const initialize = useAuthStore((state) => state.initialize)
-  const isLoading = useAuthStore((state) => state.isLoading)
 
   useEffect(() => {
     void initialize()
   }, [initialize])
-
-  if (isLoading) {
-    return <LoadingScreen />
-  }
 
   return (
     <Routes>

@@ -357,6 +357,51 @@ class ExamService:
         stretch_count = max(int(count * 0.4), 1)
         review_count = max(count - current_count - stretch_count, 1)
 
+        async def fetch(topic: Optional[str], difficulty: str, limit: int) -> List[Question]:
+            questions = await self.question_service.list_questions(
+                company_id=company_id,
+                topic=topic,
+                difficulty=difficulty,
+                verified_only=True,
+                limit=limit,
+            )
+            if not questions and company_id:
+                questions = await self.question_service.list_questions(
+                    topic=topic,
+                    difficulty=difficulty,
+                    verified_only=True,
+                    limit=limit,
+                )
+            if not questions and topic:
+                # Topic known but nothing verified for it yet: fall back to the
+                # difficulty rather than leaving a hole in the exam.
+                questions = await self.question_service.list_questions(
+                    difficulty=difficulty,
+                    verified_only=True,
+                    limit=limit,
+                )
+            return questions
+
+        if not topics:
+            # The Exams page generates without a program_id, so `topics` is
+            # empty and the loop below never runs — every exam used to degrade
+            # to "latest verified questions" with no difficulty balance.
+            mastered = sum(
+                1 for p in progress
+                if p.get("mastery_level") in ("proficient", "expert")
+            )
+            strong = bool(progress) and mastered >= max(1, len(progress) // 2)
+            mix = (
+                [("medium", current_count), ("hard", stretch_count), ("easy", review_count)]
+                if strong
+                else [("easy", current_count), ("medium", stretch_count), ("medium", review_count)]
+            )
+            for difficulty, limit in mix:
+                selected.extend(await fetch(None, difficulty, limit))
+                if len(selected) >= count * 2:
+                    break
+            return selected
+
         for topic in topics:
             level = mastery.get(topic, "novice")
             difficulties = (
@@ -365,21 +410,7 @@ class ExamService:
                 else [("medium", current_count), ("hard", stretch_count), ("easy", review_count)]
             )
             for difficulty, limit in difficulties:
-                questions = await self.question_service.list_questions(
-                    company_id=company_id,
-                    topic=topic,
-                    difficulty=difficulty,
-                    verified_only=True,
-                    limit=limit,
-                )
-                if not questions and company_id:
-                    questions = await self.question_service.list_questions(
-                        topic=topic,
-                        difficulty=difficulty,
-                        verified_only=True,
-                        limit=limit,
-                    )
-                selected.extend(questions)
+                selected.extend(await fetch(topic, difficulty, limit))
 
         return selected
 

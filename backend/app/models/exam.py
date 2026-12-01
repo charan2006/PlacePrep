@@ -10,7 +10,10 @@ class MockExamBase(BaseModel):
 
 
 class MockExamCreate(MockExamBase):
-    question_count: int = 10
+    # Unbounded before: 0/negative produced a zero-sized range in
+    # list_questions (an empty exam), and absurd values silently created a
+    # short exam.
+    question_count: int = Field(default=10, ge=1, le=50)
 
 
 class ExamAnswerSubmit(BaseModel):

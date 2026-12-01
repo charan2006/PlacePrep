@@ -48,9 +48,20 @@ export const useAuthStore = create<AuthState>()(
             }
             const profile = await api.getProfile()
             set({ profile, isAuthenticated: true })
-          } catch {
-            api.clearSession()
-            set({ user: null, profile: null, isAuthenticated: false })
+          } catch (error) {
+            const status = (error as { response?: { status?: number } })?.response?.status
+            if (status === 401 || status === 403) {
+              // Genuinely signed out.
+              api.clearSession()
+              set({ user: null, profile: null, isAuthenticated: false })
+            } else if (api.hasToken()) {
+              // Cold backend / network blip: keep the session instead of
+              // logging the user out over a timeout. The next request will
+              // refresh or surface a real 401.
+              set({ isAuthenticated: true })
+            } else {
+              set({ user: null, profile: null, isAuthenticated: false })
+            }
           } finally {
             set({ isLoading: false })
             if (!unauthorizedListenerAttached) {

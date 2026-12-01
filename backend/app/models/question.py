@@ -1,7 +1,46 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 from uuid import UUID
+
+
+def clean_starter_code(value: Any) -> Dict[str, str]:
+    """Drop unfilled languages from AI-authored starter code.
+
+    The prompts ask for {"python": "...", "javascript": "..."} and models emit
+    null for every language they skip, which made Dict[str, str] reject the
+    whole question.
+    """
+    if not isinstance(value, dict):
+        return {}
+    cleaned: Dict[str, str] = {}
+    for key, code in value.items():
+        if code is None:
+            continue
+        if isinstance(code, str):
+            text = code
+        elif isinstance(code, (int, float, bool)):
+            text = str(code)
+        else:
+            # Nested structures are not usable as source code.
+            continue
+        if text.strip():
+            cleaned[str(key)] = text
+    return cleaned
+
+
+def _as_optional_str(value: Any) -> Optional[str]:
+    """AI returns lists/dicts for fields documented as 'string or null'."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        parts = [str(v).strip() for v in value if str(v).strip()]
+        return "\n".join(parts) or None
+    if isinstance(value, dict):
+        return str(value)
+    return str(value)
 
 
 class QuestionBase(BaseModel):
@@ -22,6 +61,16 @@ class QuestionBase(BaseModel):
     tags: List[str] = Field(default_factory=list)
     source: str = Field(default="seeded", pattern="^(seeded|ai-generated|community)$")
     verified: bool = False
+
+    @field_validator("starter_code", mode="before")
+    @classmethod
+    def _coerce_starter_code(cls, value: Any) -> Dict[str, str]:
+        return clean_starter_code(value)
+
+    @field_validator("constraints", "solution", "explanation", mode="before")
+    @classmethod
+    def _coerce_optional_text(cls, value: Any) -> Optional[str]:
+        return _as_optional_str(value)
 
 
 class QuestionCreate(QuestionBase):
