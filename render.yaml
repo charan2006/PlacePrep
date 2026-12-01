@@ -41,11 +41,12 @@ services:
         generateValue: true
       - key: GROQ_API_KEY
         sync: false
-      # Groq output budget: an 8-week plan JSON needs ~2000 tokens. The old
-      # default of 800 truncated every plan and forced the deterministic
-      # fallback (the "same program for every company/role" bug).
+      # Groq output budget: an 8-week plan JSON needs ~2000 tokens, but
+      # reasoning-style fallback models truncate well below that. The old
+      # default of 800 cut every plan and forced the deterministic fallback
+      # (the "same program for every company/role" bug).
       - key: GROQ_MAX_OUTPUT_TOKENS
-        value: "4096"
+        value: "8192"
       - key: GEMINI_API_KEY
         sync: false
       # Failover when Groq is rate-limited (Gemini free tier is only 20/day).

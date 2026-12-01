@@ -25,9 +25,12 @@ class Settings(BaseSettings):
     GROQ_API_KEY: Optional[str] = None
     GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
     GROQ_MODEL: str = "qwen/qwen3.8-27b"
-    # A full 8-week plan JSON needs ~2000 tokens; 800 truncated every response,
-    # which forced every generate into the deterministic fallback plan.
-    GROQ_MAX_OUTPUT_TOKENS: int = Field(default=4096, gt=0)
+    # A full 8-week plan JSON needs ~2000 tokens, but reasoning-oriented
+    # fallback models spend output tokens before emitting visible text and
+    # silently truncate (finish_reason=length) well below that. 800 cut every
+    # response; 4096 was still hit by OpenRouter models. Verified Groq accepts
+    # 8192 for GROQ_MODEL.
+    GROQ_MAX_OUTPUT_TOKENS: int = Field(default=8192, gt=0)
 
     # OpenCode Console inference (https://opencode.ai/docs/console/api/inference)
     # base_url must include /openai/v1 — AsyncOpenAI appends /chat/completions

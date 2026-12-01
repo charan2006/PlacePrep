@@ -4,7 +4,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
-from openai import NotFoundError, RateLimitError
+from openai import InternalServerError, NotFoundError, RateLimitError
 
 from app.core.config import Settings
 from app.services.ai_service import AIService
@@ -19,6 +19,15 @@ def service(**providers):
     with patch('app.services.ai_service.get_settings', return_value=settings), \
             patch('app.services.ai_service.AsyncOpenAI', side_effect=lambda **kw: Mock()):
         return AIService()
+
+
+def chunked(content, finish_reason):
+    """A chat.completions response carrying an explicit finish_reason."""
+    response = Mock()
+    response.choices = [Mock()]
+    response.choices[0].finish_reason = finish_reason
+    response.choices[0].message.content = content
+    return response
 
 
 class ProviderTests(IsolatedAsyncioTestCase):
@@ -94,3 +103,70 @@ class ProviderTests(IsolatedAsyncioTestCase):
                 await ai._call_llm('generate')
             self.assertAlmostEqual(ai.gemini_retry_at, 100 + 3600 + 55*60 + 42.3)
             self.assertFalse(ai.available)
+
+    async def test_per_day_quota_is_not_retried_every_minute(self):
+        ai = service(OPENROUTER_API_KEY='test', OPENROUTER_MODELS='ernie:free')
+        create = AsyncMock(side_effect=RateLimitError(
+            'Rate limit exceeded: free-models-per-day. Add 10 credits',
+            response=httpx.Response(429, request=httpx.Request('POST', 'https://example.test')),
+            body=None))
+        ai.openrouter_client.chat.completions.create = create
+        with patch('app.services.ai_service.monotonic', return_value=100):
+            for _ in range(3):
+                with self.assertRaises(RuntimeError):
+                    await ai._call_llm('{"weekly_plan": []}', json_mode=True)
+            self.assertAlmostEqual(ai.openrouter_retry_at['ernie:free'], 100 + 3600)
+            # A per-day quota must not be re-probed on every request.
+            self.assertEqual(create.await_count, 1)
+            with self.assertRaises(RuntimeError):
+                await ai._call_llm('{"weekly_plan": []}', json_mode=True)
+            self.assertEqual(create.await_count, 1)
+            self.assertFalse(ai.available)
+
+    async def test_truncated_body_names_the_budget_it_hit(self):
+        ai = service(GROQ_API_KEY='test')
+        ai.groq_client.chat.completions.create = AsyncMock(return_value=chunked('', 'length'))
+        with self.assertRaises(RuntimeError) as ctx:
+            await ai._call_llm('{"weekly_plan": []}', json_mode=True)
+        self.assertIn('max_tokens=', str(ctx.exception))
+        self.assertIn('GROQ_MAX_OUTPUT_TOKENS', str(ctx.exception))
+
+    async def test_truncated_body_fails_over_instead_of_returning_garbage(self):
+        ai = service(GROQ_API_KEY='test', GEMINI_API_KEY='test')
+        ai.groq_client.chat.completions.create = AsyncMock(return_value=chunked('', 'length'))
+        ai.gemini_client.chat.completions.create = AsyncMock(
+            return_value=chunked('{"weekly_plan": [{"week_number": 1}]}', 'stop'))
+        text = await ai._call_llm('{"weekly_plan": []}', json_mode=True)
+        self.assertEqual(text, '{"weekly_plan": [{"week_number": 1}]}')
+        ai.groq_client.chat.completions.create.assert_awaited_once()
+        ai.gemini_client.chat.completions.create.assert_awaited_once()
+
+    async def test_5xx_answer_pauses_the_provider_for_a_minute(self):
+        ai = service(GEMINI_API_KEY='test')
+        ai.gemini_client.chat.completions.create = AsyncMock(side_effect=InternalServerError(
+            'service unavailable',
+            response=httpx.Response(503, request=httpx.Request('POST', 'https://example.test')),
+            body=None))
+        with patch('app.services.ai_service.monotonic', return_value=100):
+            with self.assertRaises(RuntimeError):
+                await ai._call_llm('generate')
+            self.assertAlmostEqual(ai.gemini_retry_at, 100 + AIService.UPSTREAM_COOLDOWN_SECONDS)
+            self.assertFalse(ai.available)
+
+    async def test_repeated_bad_bodies_cool_the_model_down(self):
+        ai = service(OPENROUTER_API_KEY='test', OPENROUTER_MODELS='flaky:free')
+        create = AsyncMock(return_value=chunked('definitely not json', 'stop'))
+        ai.openrouter_client.chat.completions.create = create
+        with patch('app.services.ai_service.monotonic', return_value=100):
+            for _ in range(AIService.FAIL_COOLDOWN_AFTER):
+                with self.assertRaises(RuntimeError):
+                    await ai._call_llm('{"weekly_plan": []}', json_mode=True)
+            self.assertEqual(create.await_count, AIService.FAIL_COOLDOWN_AFTER)
+            self.assertAlmostEqual(
+                ai.openrouter_retry_at['flaky:free'],
+                100 + AIService.FAIL_COOLDOWN_SECONDS,
+            )
+            self.assertFalse(ai.available)
+            with self.assertRaises(RuntimeError):
+                await ai._call_llm('{"weekly_plan": []}', json_mode=True)
+            self.assertEqual(create.await_count, AIService.FAIL_COOLDOWN_AFTER)

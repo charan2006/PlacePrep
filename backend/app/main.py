@@ -68,5 +68,13 @@ async def health_check():
             "any_ready": any(p["ready"] for p in providers),
             "providers": providers,
             "last_error": ai.last_error,
+            # Not secrets: lets a deployment be audited from outside, so
+            # "response cut off at max_tokens" can be confirmed without logs.
+            "config": {
+                "max_output_tokens": ai.settings.GROQ_MAX_OUTPUT_TOKENS,
+                "groq_model": ai.settings.GROQ_MODEL,
+                "gemini_model": ai.settings.GEMINI_MODEL,
+                "openrouter_models": ai.settings.openrouter_model_list,
+            },
         },
     }

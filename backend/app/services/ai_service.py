@@ -73,6 +73,11 @@ def _retry_seconds(exc: RateLimitError) -> float:
     if match:
         units = {'h': 3600, 'm': 60, 's': 1}
         return max(1, sum(float(n) * units[u] for n, u in re.findall(r'(\d+(?:\.\d+)?)([hms])', match[1])))
+    # OpenRouter reports "free-models-per-day" with no explicit reset. A
+    # per-minute limit resets in seconds, a per-day one in hours — using 60s
+    # for the latter would hammer a quota that is gone until midnight.
+    if re.search(r'per[-\s]?day|daily|per[-\s]?month', message, re.I):
+        return 3600.0
     # No usable hint: back off one minute rather than hammering the provider.
     return 60
 
@@ -85,6 +90,17 @@ _SECRET_RE = re.compile(
 def _scrub(text: str) -> str:
     """Strip anything key-shaped before an error is ever surfaced."""
     return _SECRET_RE.sub("[redacted]", text)
+
+
+def _is_upstream_5xx(exc: Exception) -> bool:
+    """A 5xx means the provider is down, not rate-limited.
+
+    Back off instead of retrying it on every subsequent request (Gemini's free
+    tier answers 503 constantly, which otherwise adds a wasted round-trip to
+    every failover chain).
+    """
+    status = getattr(exc, "status_code", None)
+    return isinstance(status, int) and status >= 500
 
 
 def _extract_json(text: str) -> Any:
@@ -109,6 +125,17 @@ def _extract_json(text: str) -> Any:
 
 
 class AIService:
+    #: After this many consecutive soft failures, cool the target down.
+    FAIL_COOLDOWN_AFTER = 3
+    #: How long to skip a target that keeps answering with junk.
+    FAIL_COOLDOWN_SECONDS = 120.0
+    #: How long to skip a provider answering 5xx.
+    UPSTREAM_COOLDOWN_SECONDS = 60.0
+    #: Never request fewer tokens than this: reasoning models burn output
+    #: tokens before emitting visible text, and truncating looks identical to
+    #: the model simply being verbose.
+    MIN_OUTPUT_TOKENS = 1024
+
     def __init__(self):
         self.settings = get_settings()
         self.groq_client = None
@@ -126,6 +153,10 @@ class AIService:
         self.anthropic_retry_at = 0.0
         # Last LLM failure, redacted — surfaced by /health for debugging.
         self.last_error: Optional[str] = None
+        # Consecutive soft failures per provider/model. Models that answer
+        # with empty or malformed bodies get skipped for a while rather than
+        # being retried on every request.
+        self._fail_counts: Dict[str, int] = {}
 
         if _usable_key(self.settings.GROQ_API_KEY):
             self.groq_client = AsyncOpenAI(
@@ -367,6 +398,20 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
     # ------------------------------------------------------------------
     # LLM plumbing
     # ------------------------------------------------------------------
+    def _mark_failure(self, key: str, force: float = 0.0) -> float:
+        """Record a soft failure and return a cooldown (>0 means back off)."""
+        count = self._fail_counts.get(key, 0) + 1
+        self._fail_counts[key] = count
+        if force:
+            return force
+        if count >= self.FAIL_COOLDOWN_AFTER:
+            self._fail_counts[key] = 0
+            return self.FAIL_COOLDOWN_SECONDS
+        return 0.0
+
+    def _mark_ok(self, key: str) -> None:
+        self._fail_counts.pop(key, None)
+
     async def _call_llm(
         self,
         prompt: str,
@@ -386,20 +431,46 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
             raise RuntimeError(self.last_error)
 
         errors: List[str] = []
+        # Reasoning-oriented free models spend output tokens before any
+        # visible text appears, so a tight per-call budget (256 for the
+        # short analyses) yields finish_reason=length with an empty body.
+        # Floor it: max_tokens is a ceiling, so this costs nothing when the
+        # model stops early on its own.
         budget = min(
             groq_budget or self.settings.GROQ_MAX_OUTPUT_TOKENS,
             self.settings.GROQ_MAX_OUTPUT_TOKENS,
         )
+        budget = max(budget, self.MIN_OUTPUT_TOKENS)
 
-        def accept(name: str, content: Optional[str]) -> str:
+        def accept(name: str, content: Optional[str], finish: Optional[str] = None) -> str:
+            if finish == "length":
+                # OpenRouter often returns an EMPTY body when it truncates,
+                # which otherwise surfaces as the unhelpful "returned empty
+                # content". Name the budget so the fix is obvious.
+                raise RuntimeError(
+                    f"{name} response cut off at max_tokens={budget} "
+                    f"(finish_reason=length); raise GROQ_MAX_OUTPUT_TOKENS"
+                )
             text = content or ""
             if not text:
                 raise RuntimeError(f"{name} returned empty content")
             if json_mode:
                 # Raises on truncated/markdown-mangled output -> failover.
                 _extract_json(text)
+            self._mark_ok(name)
             self.last_error = None
             return text
+
+        def soft_failure(key: str, exc: Exception) -> float:
+            """Return >0 to pause `key` for that many seconds, 0 to keep it."""
+            return self._mark_failure(
+                key,
+                force=(
+                    self.UPSTREAM_COOLDOWN_SECONDS
+                    if _is_upstream_5xx(exc)
+                    else 0.0
+                ),
+            )
 
         # 1. Groq (Primary)
         if self.groq_client and monotonic() >= self.groq_retry_at:
@@ -410,14 +481,23 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
                     max_tokens=budget,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                return accept("Groq", response.choices[0].message.content)
+                choice = response.choices[0]
+                return accept("Groq", choice.message.content, choice.finish_reason)
             except Exception as exc:
                 if isinstance(exc, RateLimitError):
                     delay = _retry_seconds(exc)
                     self.groq_retry_at = monotonic() + delay
+                    self._fail_counts.pop("groq", None)
                     logger.warning("Groq quota reached; pausing requests for %.1fs", delay)
                     errors.append("Groq quota reached")
                 else:
+                    cool = soft_failure("groq", exc)
+                    if cool:
+                        self.groq_retry_at = monotonic() + cool
+                        logger.warning(
+                            "Groq failing repeatedly; pausing for %.0fs: %s",
+                            cool, _scrub(str(exc)),
+                        )
                     errors.append(f"Groq: {_scrub(str(exc))[:200]}")
                     logger.warning("Groq request failed: %s", _scrub(str(exc)))
 
@@ -435,19 +515,29 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
                         max_tokens=budget,
                         messages=[{"role": "user", "content": prompt}],
                     )
-                    return accept(f"OpenRouter[{model}]", response.choices[0].message.content)
+                    choice = response.choices[0]
+                    return accept(
+                        f"OpenRouter[{model}]", choice.message.content, choice.finish_reason
+                    )
                 except Exception as exc:
                     if isinstance(exc, RateLimitError):
                         delay = _retry_seconds(exc)
                         self.openrouter_retry_at[model] = monotonic() + delay
+                        self._fail_counts.pop(f"OpenRouter[{model}]", None)
                         errors.append(f"OpenRouter {model}: quota ({int(delay)}s)")
                     elif isinstance(exc, (NotFoundError, BadRequestError)):
                         # Model removed / provider down — stop hammering it.
                         self.openrouter_retry_at[model] = monotonic() + 300
                         errors.append(f"OpenRouter {model}: unavailable")
                     else:
-                        errors.append(f"OpenRouter[{model}]: {_scrub(str(exc))[:160]}")
-                        logger.warning("OpenRouter model %s failed: %s", model, _scrub(str(exc)))
+                        cool = soft_failure(f"OpenRouter[{model}]", exc)
+                        if cool:
+                            self.openrouter_retry_at[model] = monotonic() + cool
+                        errors.append(f"OpenRouter {model}: {_scrub(str(exc))[:160]}")
+                        logger.warning(
+                            "OpenRouter model %s failed (next up in %.0fs): %s",
+                            model, cool, _scrub(str(exc)),
+                        )
 
         # 3. Gemini (Secondary / Fallback)
         if self.gemini_client and monotonic() >= self.gemini_retry_at:
@@ -458,7 +548,8 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
                     max_tokens=budget,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                return accept("Gemini", response.choices[0].message.content)
+                choice = response.choices[0]
+                return accept("Gemini", choice.message.content, choice.finish_reason)
             except Exception as exc:
                 if isinstance(exc, NotFoundError):
                     self.gemini_retry_at = monotonic() + 300
@@ -467,9 +558,17 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
                 elif isinstance(exc, RateLimitError):
                     delay = _retry_seconds(exc)
                     self.gemini_retry_at = monotonic() + delay
+                    self._fail_counts.pop("gemini", None)
                     logger.warning("Gemini quota reached; pausing requests for %.1fs", delay)
                     errors.append("Gemini quota reached")
                 else:
+                    cool = soft_failure("gemini", exc)
+                    if cool:
+                        self.gemini_retry_at = monotonic() + cool
+                        logger.warning(
+                            "Gemini unavailable (5xx/empty); pausing for %.0fs: %s",
+                            cool, _scrub(str(exc)),
+                        )
                     errors.append(f"Gemini: {_scrub(str(exc))[:200]}")
                     logger.warning("Gemini request failed: %s", _scrub(str(exc)))
 
@@ -482,12 +581,17 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
                     max_tokens=budget,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                return accept("OpenCode", response.choices[0].message.content)
+                choice = response.choices[0]
+                return accept("OpenCode", choice.message.content, choice.finish_reason)
             except Exception as exc:
                 if isinstance(exc, RateLimitError):
                     self.opencode_retry_at = monotonic() + _retry_seconds(exc)
+                    self._fail_counts.pop("OpenCode", None)
                     errors.append("OpenCode quota reached")
                 else:
+                    cool = soft_failure("opencode", exc)
+                    if cool:
+                        self.opencode_retry_at = monotonic() + cool
                     errors.append(f"OpenCode: {_scrub(str(exc))[:200]}")
                     logger.warning("OpenCode request failed: %s", _scrub(str(exc)))
 
@@ -500,12 +604,21 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
                     temperature=temperature,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                return accept("Anthropic", response.content[0].text)
+                block = response.content[0]
+                return accept(
+                    "Anthropic",
+                    block.text,
+                    "length" if response.stop_reason == "max_tokens" else None,
+                )
             except Exception as exc:
                 if isinstance(exc, RateLimitError):
                     self.anthropic_retry_at = monotonic() + _retry_seconds(exc)
+                    self._fail_counts.pop("Anthropic", None)
                     errors.append("Anthropic quota reached")
                 else:
+                    cool = soft_failure("anthropic", exc)
+                    if cool:
+                        self.anthropic_retry_at = monotonic() + cool
                     errors.append(f"Anthropic: {_scrub(str(exc))[:200]}")
                     logger.warning("Anthropic request failed: %s", _scrub(str(exc)))
 
@@ -518,12 +631,17 @@ Return JSON with feedback, strengths, weaknesses, recommendations and topic_prio
                     max_tokens=budget,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                return accept("OpenAI", response.choices[0].message.content)
+                choice = response.choices[0]
+                return accept("OpenAI", choice.message.content, choice.finish_reason)
             except Exception as exc:
                 if isinstance(exc, RateLimitError):
                     self.openai_retry_at = monotonic() + _retry_seconds(exc)
+                    self._fail_counts.pop("OpenAI", None)
                     errors.append("OpenAI quota reached")
                 else:
+                    cool = soft_failure("openai", exc)
+                    if cool:
+                        self.openai_retry_at = monotonic() + cool
                     errors.append(f"OpenAI: {_scrub(str(exc))[:200]}")
                     logger.warning("OpenAI request failed: %s", _scrub(str(exc)))
 
